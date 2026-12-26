@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>机まわりの配線シミュレーター</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101923; color: #eaf2fb; font: 16px system-ui, sans-serif; }
+  main { max-width: 1200px; margin: auto; padding: clamp(16px, 4vw, 44px); }
+  h1 { font-size: clamp(23px, 4vw, 38px); margin: 0 0 8px; }
+  p { color: #bdcad9; line-height: 1.6; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 16px; }
+  .view, aside { border: 1px solid #314559; border-radius: 16px; overflow: hidden; }
+  canvas { display: block; width: 100%; height: clamp(350px, 60vh, 650px); touch-action: none; }
+  aside { background: #182634; padding: 18px; }
+  fieldset { border: 0; padding: 0; margin: 0 0 20px; }
+  legend { font-weight: 700; margin-bottom: 10px; }
+  label { display: block; margin: 7px 0; }
+  input { accent-color: #53dfcf; }
+  input[type=number] { width: 90px; padding: 7px; border: 1px solid #617587; border-radius: 6px; background: #101923; color: inherit; font: inherit; }
+  output { display: block; margin-top: 18px; padding: 12px; background: #101923; border-radius: 10px; line-height: 1.65; font-variant-numeric: tabular-nums; }
+  .add-controls { display: flex; gap: 6px; align-items: stretch; margin: 8px 0; }
+  .add-controls select, .add-controls button {
+    min-width: 0; padding: 7px 9px; border: 1px solid #617587; border-radius: 6px;
+    color: inherit; background: #101923; font: inherit;
+  }
+  .add-controls select { flex: 1; }
+  .add-controls button { min-width: 42px; cursor: pointer; color: #53dfcf; font-weight: 700; }
+  .edit { margin-bottom: 18px; }
+  .dimensions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .dimensions input[type=number] { width: 100%; }
+  .edit small { display: block; color: #bdcad9; margin-top: 6px; }
+  .edit[hidden] { display: none; }
+  .legend { padding: 0 14px; font-size: .9rem; }
+  .legend span { white-space: nowrap; }
+  @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>机まわりの配線シミュレーター</h1>
+  <p>同じコンセントと機器をつなぐ3つのルートを比べます。ドラッグで回転、ホイールで拡大できます。</p>
+  <div class="layout">
+    <section class="view" aria-label="配線の3Dビュー">
+      <canvas id="view" aria-label="壁と机、配線ルートの3Dモデル"></canvas>
+      <p class="legend"><span style="color:#75bcff">● コンセント側</span>　<span style="color:#c6a9ff">● 機器側</span>　<span style="color:#ff777e">● 干渉区間</span>　<span style="color:#58e5d2">● 干渉なしの区間</span></p>
+    </section>
+    <aside>
+      <label><input id="edit-mode" type="checkbox"> 編集モード</label>
+      <label><input id="person-toggle" type="checkbox"> 人物を表示（170 cm）</label>
+      <div class="add-controls">
+        <select id="model-type" aria-label="追加する家具">
+          <option value="cabinet">収納棚</option>
+          <option value="stool">スツール</option>
+          <option value="box">収納ボックス</option>
+        </select>
+        <button id="add-model" type="button" aria-label="家具を追加">＋</button>
+      </div>
+      <section id="edit-panel" class="edit" hidden>
+        <small>家具や人物をドラッグして床面上を移動。空いている場所をドラッグすると視点が回転します。</small>
+        <label for="tatami">部屋の広さ（畳）</label>
+        <input id="tatami" type="number" min="1" max="40" step="0.5" value="6">
+        <small id="room-size"></small>
+        <fieldset>
+          <legend>机の寸法（cm）</legend>
+          <div class="dimensions" id="desk-size"></div>
+        </fieldset>
+        <fieldset>
+          <legend>機器の寸法（cm）</legend>
+          <div class="dimensions" id="device-size"></div>
+        </fieldset>
+        <small id="edit-status" role="status"></small>
+      </section>
+      <fieldset>
+        <legend>配線ルート</legend>
+        <label><input type="radio" name="route" value="direct" checked> 直線でつなぐ</label>
+        <label><input type="radio" name="route" value="front"> 机の手前を回る</label>
+        <label><input type="radio" name="route" value="back"> 壁側を通す</label>
+      </fieldset>
+      <label for="length">手持ちのケーブル（m）</label>
+      <input id="length" type="number" min="0.1" step="0.1" value="2.0">
+      <output id="result" aria-live="polite">3Dシーンを読み込み中…</output>
+      <p>配線長には壁のコンセントから機器までを含みます。目盛りは壁の内寸です。ズームすると10 cm刻みが表示されます。</p>
+    </aside>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@8.0.0/babylon.js"></script>
+<script>
+const canvas = document.querySelector("#view");
+const result = document.querySelector("#result");
+const cableLength = document.querySelector("#length");
+
+function startDemo() {
+  const B = window.BABYLON;
+  const engine = new B.Engine(canvas, true);
+  const scene = new B.Scene(engine);
+  scene.clearColor = B.Color4.FromHexString("#25394bff");
+  const point = (x, y, z) => new B.Vector3(x, y, z);
+  const camera = new B.ArcRotateCamera("camera", 1.24, 0.95, 5.2, point(0, 0.65, 0.08), scene);
+  camera.lowerRadiusLimit = 1.7;
+  camera.upperRadiusLimit = 18;
+  camera.upperBetaLimit = 1.48;
+  camera.attachControl(canvas, true);
+  new B.HemisphericLight("sky", point(0.3, 1, -0.5), scene).intensity = 1.12;
+
+  function material(name, color, alpha = 1, emissive = false) {
+    const mat = new B.StandardMaterial(name, scene);
+    mat.diffuseColor = B.Color3.FromHexString(color);
+    mat.specularColor = B.Color3.Black();
+    if (emissive) mat.emissiveColor = mat.diffuseColor.scale(0.55);
+    mat.alpha = alpha;
+    return mat;
+  }
+
+  function box(name, center, size, mat) {
+    const mesh = B.MeshBuilder.CreateBox(name, {
+      width: size[0], height: size[1], depth: size[2]
+    }, scene);
+    mesh.position.set(...center);
+    mesh.material = mat;
+    mesh.computeWorldMatrix(true);
+    return mesh;
+  }
+
+  const floor = material("床", "#91a6b6");
+  const wall = material("壁", "#c3d1db");
+  const metal = material("机の脚", "#455c72");
+  const wood = material("透過表示した天板", "#d7a16d", 0.38);
+  const blue = material("コンセント側", "#489aff", 1, true);
+  const purple = material("機器側", "#aa81ff", 1, true);
+  const teal = material("干渉なし", "#24dfbd", 1, true);
+  const red = material("干渉あり", "#ff455c", 1, true);
+
+  const editMode = document.querySelector("#edit-mode");
+  const editPanel = document.querySelector("#edit-panel");
+  const tatamiInput = document.querySelector("#tatami");
+  const roomSize = document.querySelector("#room-size");
+  const editStatus = document.querySelector("#edit-status");
+  const room = { width: 0, depth: 0 };
+  const desk = { x: 0, z: -0.62, width: 1.26, depth: 0.78, height: 0.75 };
+  const device = { x: 0.77, z: 0, width: 0.14, depth: 0.16, height: 0.11 };
+  const furniture = new Map();
+  const addedModels = [];
+  const person = { x: -0.65, z: 0.55, width: 0.55, depth: 0.32, height: 1.7 };
+  const personParts = [];
+  const rulers = [];
+  const shell = [];
+  const obstacles = [];
+  const unit = [1, 1, 1];
+  const createPart = (name, mat) => box(name, [0, 0, 0], unit, mat);
+  const roomFloor = createPart("床", floor);
+  const backWall = createPart("奥の壁", wall);
+  const leftWall = createPart("左の壁（断面）", wall);
+  const rightWall = createPart("右の壁（断面）", wall);
+  const nearWall = createPart("手前の壁（断面）", wall);
+  shell.push(roomFloor, backWall, leftWall, rightWall, nearWall);
+  const outlet = createPart("コンセント", blue);
+  const top = createPart("天板", wood);
+  obstacles.push(top);
+  for (let i = 0; i < 4; i += 1) obstacles.push(createPart("机の脚", metal));
+  const deviceBody = createPart("機器", purple);
+  for (const mesh of obstacles) furniture.set(mesh, desk);
+  furniture.set(deviceBody, device);
+
+  function place(mesh, x, y, z, width, height, depth) {
+    mesh.position.set(x, y, z);
+    mesh.scaling.set(width, height, depth);
+    mesh.computeWorldMatrix(true);
+  }
+
+  function roomItems() {
+    return [desk, device, person, ...addedModels];
+  }
+
+  function discardRulers() {
+    for (const {mesh, mat} of rulers) {
+      mesh.dispose();
+      mat.dispose(false, true);
+    }
+    rulers.length = 0;
+  }
+
+  function createRuler(name, length, x, y, z, turn, vertical = false) {
+    const stripHeight = 0.17;
+    const textureWidth = Math.min(4096, Math.ceil(length * 350));
+    const textureHeight = 96;
+    const texture = new B.DynamicTexture(name, { width: textureWidth, height: textureHeight }, scene, true);
+    texture.hasAlpha = true;
+    const mat = new B.StandardMaterial(name, scene);
+    mat.diffuseTexture = texture;
+    mat.emissiveColor = B.Color3.White();
+    mat.disableLighting = true;
+    mat.backFaceCulling = false;
+    const mesh = B.MeshBuilder.CreatePlane(name, { width: length, height: stripHeight }, scene);
+    mesh.material = mat;
+    mesh.isPickable = false;
+    mesh.position.set(x, y, z);
+    mesh.rotation.set(0, turn, vertical ? Math.PI / 2 : 0);
+    rulers.push({mesh, mat, texture, length, textureWidth, textureHeight});
+  }
+
+  let rulerDetail;
+  function updateRulers(fine) {
+    rulerDetail = fine;
+    for (const {texture, length, textureWidth: w, textureHeight: h} of rulers) {
+      const context = texture.getContext();
+      context.clearRect(0, 0, w, h);
+      context.fillStyle = "rgba(16, 31, 46, 0.9)";
+      context.fillRect(0, 0, w, h);
+      context.strokeStyle = "#c8e3ef";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(0, h - 4);
+      context.lineTo(w, h - 4);
+      context.stroke();
+      const step = fine ? 1 : 10;
+      for (let tenth = 0; tenth <= Math.floor(length * 10 + 1e-6); tenth += step) {
+        const position = Math.max(2, Math.min(w - 2, (tenth / 10) / length * w));
+        const major = tenth % 10 === 0;
+        const half = tenth % 5 === 0;
+        const tickTop = major ? 30 : half ? 43 : 59;
+        context.strokeStyle = major ? "#ffffff" : "#a8c4d5";
+        context.lineWidth = major ? 3 : 2;
+        context.beginPath();
+        context.moveTo(position, tickTop);
+        context.lineTo(position, h - 4);
+        context.stroke();
+        if (major) {
+          const label = `${tenth / 10} m`;
+          context.font = "bold 23px sans-serif";
+          context.fillStyle = "#ffffff";
+          context.fillText(label, Math.max(4, Math.min(w - context.measureText(label).width - 4, position - 15)), 24);
+        }
+      }
+      texture.update();
+    }
+  }
+
+  function buildRulers() {
+    const {width, depth} = room;
+    const x = width / 2;
+    const z = depth / 2;
+    discardRulers();
+    createRuler("奥壁の幅目盛り", width, 0, 0.17, -z + 0.005, Math.PI);
+    createRuler("手前壁の幅目盛り", width, 0, 0.17, z - 0.005, Math.PI);
+    createRuler("左壁の奥行き目盛り", depth, -x + 0.005, 0.17, 0, -Math.PI / 2);
+    createRuler("右壁の奥行き目盛り", depth, x - 0.005, 0.17, 0, -Math.PI / 2);
+    createRuler("奥壁の高さ目盛り", 2.4, x - 0.12, 1.2, -z + 0.006, Math.PI, true);
+    updateRulers(Boolean(rulerDetail));
+  }
+
+  function addPerson() {
+    const clothes = material("人物の服", "#eea452");
+    const trousers = material("人物のパンツ", "#344360");
+    const skin = material("人物の肌", "#e8b890");
+    const shoes = material("人物の靴", "#293345");
+    function part(mesh, mat, x, y, z = 0, tilt = 0) {
+      mesh.material = mat;
+      mesh.rotation.z = tilt;
+      furniture.set(mesh, person);
+      personParts.push({mesh, x, y, z});
+    }
+    function ellipsoid(name, w, h, d) {
+      return B.MeshBuilder.CreateSphere(name, { diameterX: w, diameterY: h, diameterZ: d, segments: 14 }, scene);
+    }
+    function limb(name, topDiameter, bottomDiameter, height) {
+      return B.MeshBuilder.CreateCylinder(name, { diameterTop: topDiameter, diameterBottom: bottomDiameter, height, tessellation: 12 }, scene);
+    }
+    part(ellipsoid("頭", 0.17, 0.22, 0.18), skin, 0, 1.59);
+    part(limb("首", 0.08, 0.08, 0.11), skin, 0, 1.46);
+    part(ellipsoid("胴体", 0.37, 0.53, 0.22), clothes, 0, 1.21);
+    part(ellipsoid("腰", 0.30, 0.22, 0.22), trousers, 0, 0.94);
+    for (const side of [-1, 1]) {
+      part(limb("腕", 0.105, 0.067, 0.47), clothes, side * 0.218, 1.18, 0, side * 0.16);
+      part(ellipsoid("手", 0.071, 0.12, 0.066), skin, side * 0.255, 0.905);
+      part(limb("人物の脚", 0.14, 0.093, 0.84), trousers, side * 0.084, 0.48);
+      part(ellipsoid("靴", 0.11, 0.10, 0.24), shoes, side * 0.086, 0.05, 0.044);
+    }
+    for (const {mesh} of personParts) mesh.setEnabled(false);
+  }
+
+  const catalog = {
+    cabinet: { name: "収納棚", width: 0.60, depth: 0.36, height: 0.87, color: "#b48c69" },
+    stool: { name: "スツール", width: 0.38, depth: 0.38, height: 0.45, color: "#ba855f" },
+    box: { name: "収納ボックス", width: 0.45, depth: 0.33, height: 0.30, color: "#6891a5" }
+  };
+  const catalogMaterials = new Map();
+
+  function addModel(type) {
+    const spec = catalog[type];
+    const item = { ...spec, x: 0, z: 0, parts: [] };
+    const existing = roomItems().filter(other => other !== person || personToggle.checked);
+    const maxX = (room.width - item.width) / 2;
+    const maxZ = (room.depth - item.depth) / 2;
+    let found = false;
+    for (let z = maxZ; z >= -maxZ - 1e-8 && !found; z -= 0.1) {
+      for (let x = -maxX; x <= maxX + 1e-8; x += 0.1) {
+        const clear = existing.every(other =>
+          Math.abs(x - other.x) >= (item.width + other.width) / 2 + 0.05 ||
+          Math.abs(z - other.z) >= (item.depth + other.depth) / 2 + 0.05);
+        if (!clear) continue;
+        Object.assign(item, {x, z});
+        found = true;
+        break;
+      }
+    }
+    editMode.checked = true;
+    editPanel.hidden = false;
+    if (!found) {
+      editStatus.textContent = "追加できる空きがありません。家具を移動するか、部屋を広げてください。";
+      return;
+    }
+    if (!catalogMaterials.has(type)) catalogMaterials.set(type, material(spec.name, spec.color));
+    const mat = catalogMaterials.get(type);
+    const addPart = (x, y, z, w, h, d) => {
+      const mesh = createPart(spec.name, mat);
+      item.parts.push({mesh, x, y, z, w, h, d});
+      furniture.set(mesh, item);
+      obstacles.push(mesh);
+    };
+    const {width: w, depth: d, height: h} = item;
+    if (type === "cabinet") {
+      for (const side of [-1, 1]) addPart(side * (w / 2 - 0.015), h / 2, 0, 0.03, h, d);
+      for (const y of [0.02, h / 2, h - 0.02]) addPart(0, y, 0, w, 0.04, d);
+      addPart(0, h / 2, -d / 2 + 0.01, w, h, 0.02);
+    } else if (type === "stool") {
+      addPart(0, h - 0.028, 0, w, 0.056, d);
+      for (const x of [-0.14, 0.14]) {
+        for (const z of [-0.14, 0.14]) addPart(x, (h - 0.056) / 2, z, 0.045, h - 0.056, 0.045);
+      }
+    } else {
+      addPart(0, h / 2, 0, w, h, d);
+    }
+    addedModels.push(item);
+    editStatus.textContent = `${spec.name}を追加しました。追加した家具は${addedModels.length}点です。`;
+    refresh();
+  }
+
+  function clampFurniture(item) {
+    const xLimit = (room.width - item.width) / 2;
+    const zLimit = (room.depth - item.depth) / 2;
+    item.x = Math.min(xLimit, Math.max(-xLimit, item.x));
+    item.z = Math.min(zLimit, Math.max(-zLimit, item.z));
+  }
+
+  function refreshFurniture() {
+    const thickness = Math.min(0.055, desk.height / 4);
+    const legHeight = desk.height - thickness;
+    const legSize = Math.min(0.09, desk.width / 4, desk.depth / 4);
+    place(top, desk.x, desk.height - thickness / 2, desk.z, desk.width, thickness, desk.depth);
+    let index = 1;
+    for (const xSign of [-1, 1]) {
+      for (const zSign of [-1, 1]) {
+        const x = desk.x + xSign * (desk.width / 2 - legSize * 0.9);
+        const z = desk.z + zSign * (desk.depth / 2 - legSize * 0.9);
+        place(obstacles[index++], x, legHeight / 2, z, legSize, legHeight, legSize);
+      }
+    }
+    place(deviceBody, device.x, device.height / 2, device.z, device.width, device.height, device.depth);
+    for (const {mesh, x, y, z} of personParts) mesh.position.set(person.x + x, y, person.z + z);
+    for (const item of addedModels) {
+      for (const {mesh, x, y, z, w, h, d} of item.parts) place(mesh, item.x + x, y, item.z + z, w, h, d);
+    }
+  }
+
+  function resizeRoom(tatami) {
+    // 畳数は面積。縦横比は代表的な長方形・正方形の近似。
+    const aspect = new Map([[3, 1.5], [4.5, 1], [6, 4 / 3], [8, 1]]).get(tatami) ?? 4 / 3;
+    const area = tatami * 1.62;
+    const width = Math.sqrt(area * aspect);
+    const depth = area / width;
+    if (roomItems().some(item => item.width > width || item.depth > depth)) {
+      editStatus.textContent = "家具が収まりません。先に家具の幅か奥行きを縮めてください。";
+      return false;
+    }
+    Object.assign(room, { width, depth });
+    roomSize.textContent = `${width.toFixed(2)} × ${depth.toFixed(2)} m / ${area.toFixed(2)} m²`;
+    const halfWidth = width / 2;
+    const halfDepth = depth / 2;
+    place(roomFloor, 0, -0.035, 0, width, 0.07, depth);
+    place(backWall, 0, 1.2, -halfDepth - 0.035, width + 0.14, 2.4, 0.07);
+    place(leftWall, -halfWidth - 0.035, 0.045, 0, 0.07, 0.09, depth);
+    place(rightWall, halfWidth + 0.035, 0.045, 0, 0.07, 0.09, depth);
+    place(nearWall, 0, 0.045, halfDepth + 0.035, width + 0.14, 0.09, 0.07);
+    place(outlet, -halfWidth * 0.64, 0.28, -halfDepth + 0.018, 0.12, 0.09, 0.036);
+    for (const item of roomItems()) clampFurniture(item);
+    buildRulers();
+    camera.radius = Math.max(4.1, Math.max(width, depth) * 1.45);
+    editStatus.textContent = "";
+    return true;
+  }
+
+  function routePoints(name) {
+    const y = Math.min(0.12, device.height * 0.7);
+    const plug = point(outlet.position.x, outlet.position.y, outlet.position.z + 0.027);
+    const wallSide = point(plug.x, y, plug.z);
+    const terminal = point(device.x, y, device.z - device.depth / 2);
+    const path = [plug, wallSide];
+    if (name !== "direct") {
+      const z = name === "back" ?
+        Math.max(-room.depth / 2 + 0.04, desk.z - desk.depth / 2 - 0.12) :
+        Math.min(room.depth / 2 - 0.04, desk.z + desk.depth / 2 + 0.12);
+      path.push(point(plug.x, y, z), point(terminal.x, y, z));
+      // 机の手前を回る配線は、機器の手前側の面につなぐ。
+      if (name === "front") terminal.z = device.z + device.depth / 2;
+    }
+    return [...path, terminal];
+  }
+
+  // 線分を a + t(b - a) として、各軸で箱の内側にある t の範囲を絞る。
+  function intersectsBox(a, b, bounds) {
+    let enter = 0;
+    let exit = 1;
+    for (const axis of ["x", "y", "z"]) {
+      const min = bounds.minimumWorld[axis];
+      const max = bounds.maximumWorld[axis];
+      const delta = b[axis] - a[axis];
+      if (Math.abs(delta) < 1e-9) {
+        if (a[axis] < min || a[axis] > max) return false;
+        continue;
+      }
+      const t1 = (min - a[axis]) / delta;
+      const t2 = (max - a[axis]) / delta;
+      enter = Math.max(enter, Math.min(t1, t2));
+      exit = Math.min(exit, Math.max(t1, t2));
+      if (enter > exit) return false;
+    }
+    return true;
+  }
+
+  function marker(name, position, mat, diameter) {
+    const mesh = B.MeshBuilder.CreateSphere(name, { diameter, segments: 12 }, scene);
+    mesh.position.copyFrom(position);
+    mesh.material = mat;
+    return mesh;
+  }
+
+
+  let meshes = [];
+  let distance = 0;
+  let hitCount = 0;
+  function showResult() {
+    const available = cableLength.valueAsNumber;
+    let margin = "ケーブル長を入力してください";
+    if (Number.isFinite(available) && available >= 0.1) {
+      const difference = available - distance;
+      margin = Math.abs(difference) < 1e-9 ? "長さぴったり" :
+        `${Math.abs(difference).toFixed(2)} m ${difference < 0 ? "不足" : "余り"}`;
+    }
+    const lines = [
+      `経路長 ${distance.toFixed(2)} m`,
+      hitCount ? `机と干渉あり（${hitCount}区間）` : "机との干渉なし",
+      margin
+    ];
+    result.replaceChildren(...lines.map(line => {
+      const div = document.createElement("div");
+      div.textContent = line;
+      return div;
+    }));
+  }
+
+  function showRoute(name) {
+    meshes.forEach(mesh => mesh.dispose());
+    meshes = [];
+    distance = 0;
+    hitCount = 0;
+    const route = routePoints(name);
+    meshes.push(marker("比較起点", route[0], blue, 0.065));
+    meshes.push(marker("比較終点", route.at(-1), purple, 0.065));
+    for (let i = 1; i < route.length; i += 1) {
+      const a = route[i - 1];
+      const b = route[i];
+      if (B.Vector3.DistanceSquared(a, b) < 1e-12) continue;
+      const hit = obstacles.some(mesh => intersectsBox(a, b, mesh.getBoundingInfo().boundingBox));
+      distance += B.Vector3.Distance(a, b);
+      if (hit) hitCount += 1;
+      const segment = B.MeshBuilder.CreateTube("配線区間", {
+        path: [a, b], radius: 0.018, tessellation: 12
+      }, scene);
+      segment.material = hit ? red : teal;
+      meshes.push(segment);
+    }
+    for (const bend of route.slice(1, -1)) {
+      meshes.push(marker("経由点", bend, teal, 0.036));
+    }
+    showResult();
+  }
+
+  const selectedRoute = () => document.querySelector('[name="route"]:checked').value;
+  function refresh() {
+    refreshFurniture();
+    showRoute(selectedRoute());
+  }
+
+  function addDimensionInputs(containerId, item) {
+    const fields = [["width", "幅"], ["depth", "奥行き"], ["height", "高さ"]];
+    for (const [key, title] of fields) {
+      const label = document.createElement("label");
+      label.textContent = title;
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "1";
+      input.step = "any";
+      input.value = Number((item[key] * 100).toFixed(6));
+      input.addEventListener("change", () => {
+        const meters = input.valueAsNumber / 100;
+        const limit = { width: room.width, depth: room.depth, height: 2.4 }[key];
+        if (!Number.isFinite(meters) || meters < 0.01 || meters > limit) {
+          input.value = Number((item[key] * 100).toFixed(6));
+          editStatus.textContent = `${title}は 1〜${Math.floor(limit * 100)} cm の範囲で入力してください。`;
+          return;
+        }
+        item[key] = meters;
+        clampFurniture(item);
+        editStatus.textContent = "";
+        refresh();
+      });
+      label.append(input);
+      document.querySelector(containerId).append(label);
+    }
+  }
+
+  const personToggle = document.querySelector("#person-toggle");
+  addPerson();
+  personToggle.addEventListener("change", () => {
+    for (const {mesh} of personParts) mesh.setEnabled(personToggle.checked);
+  });
+  document.querySelector("#add-model").addEventListener("click", () => {
+    addModel(document.querySelector("#model-type").value);
+    engine.resize();
+  });
+
+  let currentTatami = 6;
+  resizeRoom(currentTatami);
+  addDimensionInputs("#desk-size", desk);
+  addDimensionInputs("#device-size", device);
+  tatamiInput.addEventListener("change", () => {
+    const value = tatamiInput.valueAsNumber;
+    if (!tatamiInput.checkValidity() || !Number.isFinite(value)) {
+      tatamiInput.value = currentTatami;
+      editStatus.textContent = "畳数は 1〜40 の範囲で、0.5畳刻みで入力してください。";
+      return;
+    }
+    if (!resizeRoom(value)) {
+      tatamiInput.value = currentTatami;
+      return;
+    }
+    currentTatami = value;
+    refresh();
+  });
+  editMode.addEventListener("change", () => {
+    editPanel.hidden = !editMode.checked;
+    engine.resize();
+  });
+
+  // マウスポインターから床面 y=0 への交点を求め、つかんだ位置と中心の差を保つ。
+  function pointerPosition(event) {
+    const rect = canvas.getBoundingClientRect();
+    return [event.clientX - rect.left, event.clientY - rect.top];
+  }
+
+  function groundPoint(event) {
+    const [x, y] = pointerPosition(event);
+    const ray = scene.createPickingRay(x, y, B.Matrix.Identity(), camera);
+    if (Math.abs(ray.direction.y) < 0.001) return null;
+    const distance = -ray.origin.y / ray.direction.y;
+    return distance >= 0 ? ray.origin.add(ray.direction.scale(distance)) : null;
+  }
+
+  let drag = null;
+  canvas.addEventListener("pointerdown", event => {
+    if (!editMode.checked || event.button !== 0 || drag) return;
+    const [x, y] = pointerPosition(event);
+    const hit = scene.pick(x, y, mesh => furniture.has(mesh) || shell.includes(mesh));
+    const item = furniture.get(hit?.pickedMesh);
+    const floorPoint = groundPoint(event);
+    if (!item || !floorPoint) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    canvas.setPointerCapture(event.pointerId);
+    drag = { item, id: event.pointerId, dx: item.x - floorPoint.x, dz: item.z - floorPoint.z };
+    canvas.style.cursor = "grabbing";
+  }, true);
+  canvas.addEventListener("pointermove", event => {
+    if (drag?.id !== event.pointerId) return;
+    event.stopImmediatePropagation();
+    const floorPoint = groundPoint(event);
+    if (!floorPoint) return;
+    drag.item.x = floorPoint.x + drag.dx;
+    drag.item.z = floorPoint.z + drag.dz;
+    clampFurniture(drag.item);
+    refresh();
+  }, true);
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(name, event => {
+      if (drag?.id !== event.pointerId) return;
+      drag = null;
+      canvas.style.cursor = "";
+    });
+  }
+
+  document.querySelectorAll('[name="route"]').forEach(input => {
+    input.addEventListener("change", () => showRoute(input.value));
+  });
+  cableLength.addEventListener("input", showResult);
+  refresh();
+  engine.runRenderLoop(() => {
+    // 画面上で10 cmが約14px以上になるズームでは細かな目盛りを出す。
+    const pixelsPerMeter = canvas.clientHeight / (2 * camera.radius * Math.tan(camera.fov / 2));
+    const fine = pixelsPerMeter >= 140;
+    if (fine !== rulerDetail) updateRulers(fine);
+    scene.render();
+  });
+  window.addEventListener("resize", () => engine.resize());
+}
+
+try {
+  if (!window.BABYLON) throw new Error("Babylon.jsを読み込めませんでした。");
+  startDemo();
+} catch (error) {
+  result.textContent = "3D表示を開始できませんでした。インターネット接続とブラウザのWebGL設定を確認してください。";
+  console.error(error);
+}
+</script>
+</body>
+</html>
